@@ -1,0 +1,345 @@
+# JCZN ESP32-2432S028R — ILI9341 320x240 + XPT2046. Vendor: http://pan.jczn1688.com/1/ESP32%20module
+# Arduino: variants/jczn_2432s028r — TFT MISO=12 MOSI=13 SCK=14 CS=15 DC=2 BL=21.
+substitutions:
+  device_name: cyd-button
+  friendly_name: CYD Touch Button
+  webhook_url: "https://httpbin.org/status/200"
+  # JCZN 2432S028R = ILI9341 (see file header). Not ST7789.
+  lcd_board: ESP32-2432S028
+  lcd_data_rate: 20MHz
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+  # Backlight as early as possible (lower priority number = runs sooner).
+  on_boot:
+    - priority: 10
+      then:
+        - light.turn_on:
+            id: display_backlight
+            brightness: 100%
+
+esp32:
+  board: esp32dev
+  framework:
+    type: arduino
+
+logger:
+  level: DEBUG
+  logs:
+    lvgl: DEBUG
+    mipi_spi: DEBUG
+
+api:
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "${friendly_name} setup"
+    password: "configme123"
+
+captive_portal:
+
+http_request:
+  verify_ssl: true
+
+spi:
+  # JCZN 2432S028R: TFT_SCK=14, MOSI=13, MISO=12 (HSPI; SDO wired per vendor / arduino-esp32 variant).
+  - id: lcd
+    clk_pin: GPIO14
+    mosi_pin: GPIO13
+    miso_pin: GPIO12
+  - id: touch
+    clk_pin: GPIO25
+    mosi_pin: GPIO32
+    miso_pin: GPIO39
+
+# LVGL uses built-in montserrat fonts; extra fonts optional for glyphs.
+
+display:
+  # mipi_spi: preset sets controller init + pins; override only what we need.
+  - platform: mipi_spi
+    id: cyd_display
+    spi_id: lcd
+    model: ${lcd_board}
+    cs_pin: 15
+    dc_pin: 2
+    dimensions:
+      width: 320
+      height: 240
+    auto_clear_enabled: false
+    update_interval: never
+    show_test_card: false
+    data_rate: ${lcd_data_rate}
+    invert_colors: false
+    # Fixes garbage/stripe lines with partial flush (see esphome/issues/14184); use 1 not 2.
+    draw_rounding: 1
+
+output:
+  - platform: ledc
+    pin: GPIO21
+    id: backlight_pwm
+
+light:
+  - platform: monochromatic
+    id: display_backlight
+    output: backlight_pwm
+    name: "${friendly_name} backlight"
+    restore_mode: ALWAYS_ON
+
+touchscreen:
+  id: cyd_touch
+  platform: xpt2046
+  # Required so raw ADC maps to display pixels for LVGL hit-testing.
+  display: cyd_display
+  spi_id: touch
+  cs_pin: 33
+  interrupt_pin: 36
+  update_interval: 50ms
+  threshold: 300
+  # With swap_xy, these pairs apply to the axes *after* the swap — use the former Y range for x_* and
+  # former X range for y_* (see https://github.com/esphome/esphome/issues/12561#issuecomment-2748780264).
+  calibration:
+    x_min: 340
+    x_max: 3860
+    y_min: 280
+    y_max: 3860
+  transform:
+    mirror_x: true
+    # Vertical invert: without this, hits register on the opposite vertical half (e.g. must tap above the WiFi link).
+    mirror_y: true
+    # JCZN / CYD landscape: raw panel axes often match display Y/X — needed for corner taps to line up.
+    swap_xy: true
+
+# Binds LVGL textareas to ESPHome text entities (for wifi.configure templates).
+text:
+  - platform: lvgl
+    id: wifi_ssid_text
+    name: "${friendly_name} WiFi SSID"
+    internal: true
+    mode: text
+    widget: wifi_ssid_ta
+  - platform: lvgl
+    id: wifi_pass_text
+    name: "${friendly_name} WiFi password"
+    internal: true
+    mode: password
+    widget: wifi_pass_ta
+
+lvgl:
+  displays:
+    - cyd_display
+  touchscreens:
+    - touchscreen_id: cyd_touch
+  # Keep buffer modest on ESP32 without PSRAM — 25% + full_refresh caused a black screen (alloc/render failure).
+  buffer_size: 12%
+  full_refresh: false
+  draw_rounding: 2
+  default_font: montserrat_14
+  theme:
+    dark_mode: true
+  # Ensures something visible is drawn behind widgets (avoids “backlight only”).
+  bottom_layer:
+    widgets:
+      - obj:
+          width: 100%
+          height: 100%
+          bg_color: 0x263238
+          bg_opa: COVER
+          border_width: 0
+          radius: 0
+  pages:
+    - id: page_main
+      scrollable: false
+      bg_opa: TRANSP
+      widgets:
+        - button:
+            id: btn_webhook
+            align: CENTER
+            y: -5
+            width: 300
+            height: 120
+            bg_color: 0xCC8800
+            shadow_width: 0
+            text: "WEBHOOK"
+            text_font: montserrat_24
+            on_click:
+              then:
+                - logger.log:
+                    format: "Webhook button"
+                - http_request.get:
+                    url: ${webhook_url}
+        - label:
+            id: lbl_wifi_link
+            align: BOTTOM_MID
+            y: -12
+            width: 300
+            height: 48
+            long_mode: WRAP
+            text_align: CENTER
+            text: "WiFi / network setup"
+            text_font: montserrat_16
+            text_color: 0x90CAF9
+            text_decor:
+              - UNDERLINE
+            on_click:
+              then:
+                - lvgl.label.update:
+                    id: wifi_status_lbl
+                    text: "Enter SSID/password, then Save"
+                - lvgl.page.show:
+                    id: page_wifi
+                    animation: OVER_LEFT
+                    time: 200ms
+
+    # Form scrolls in the top band; keyboard stays fixed (y≥138) so keys stay aligned with touch.
+    - id: page_wifi
+      scrollable: false
+      bg_opa: TRANSP
+      widgets:
+        - obj:
+            id: wifi_form_scroll
+            scrollable: true
+            scrollbar_mode: AUTO
+            x: 0
+            y: 0
+            width: 320
+            height: 138
+            pad_all: 6
+            border_width: 0
+            bg_opa: TRANSP
+            layout:
+              type: flex
+              flex_flow: column
+              flex_align_main: start
+              flex_align_cross: stretch
+              pad_row: 4
+            widgets:
+              - label:
+                  text: "SSID"
+                  text_font: montserrat_14
+                  text_color: 0xEEEEEE
+              - textarea:
+                  id: wifi_ssid_ta
+                  height: 28
+                  one_line: true
+                  max_length: 32
+                  placeholder_text: "Network name"
+                  text_font: montserrat_14
+                  on_click:
+                    then:
+                      - lvgl.keyboard.update:
+                          id: wifi_kb
+                          textarea: wifi_ssid_ta
+              - label:
+                  text: "Password"
+                  text_font: montserrat_14
+                  text_color: 0xEEEEEE
+              - textarea:
+                  id: wifi_pass_ta
+                  height: 28
+                  one_line: true
+                  password_mode: true
+                  max_length: 64
+                  placeholder_text: "WiFi password"
+                  text_font: montserrat_14
+                  on_click:
+                    then:
+                      - lvgl.keyboard.update:
+                          id: wifi_kb
+                          textarea: wifi_pass_ta
+              - label:
+                  id: wifi_status_lbl
+                  long_mode: DOT
+                  text: "Enter SSID/password, then Save"
+                  text_font: montserrat_12
+                  text_color: 0xA0A0A0
+              - obj:
+                  height: 32
+                  border_width: 0
+                  bg_opa: TRANSP
+                  layout:
+                    type: flex
+                    flex_flow: row
+                    flex_align_main: space_between
+                  widgets:
+                    - button:
+                        width: 140
+                        height: 28
+                        shadow_width: 0
+                        text: "Back"
+                        text_font: montserrat_14
+                        on_click:
+                          then:
+                            - lvgl.label.update:
+                                id: wifi_status_lbl
+                                text: ""
+                            - lvgl.page.show:
+                                id: page_main
+                                animation: OVER_RIGHT
+                                time: 200ms
+                    - button:
+                        width: 140
+                        height: 28
+                        shadow_width: 0
+                        text: "Save"
+                        text_font: montserrat_14
+                        on_click:
+                          then:
+                            - if:
+                                condition:
+                                  lambda: return id(wifi_ssid_text).state.empty();
+                                then:
+                                  - lvgl.label.update:
+                                      id: wifi_status_lbl
+                                      text: "SSID required"
+                                  - logger.log: "WiFi: SSID empty"
+                                else:
+                                  - lvgl.label.update:
+                                      id: wifi_status_lbl
+                                      text: "Connecting…"
+                                  - wifi.configure:
+                                      ssid: !lambda return id(wifi_ssid_text).state;
+                                      password: !lambda return id(wifi_pass_text).state;
+                                      save: true
+                                      timeout: 45s
+                                      on_connect:
+                                        then:
+                                          - lvgl.label.update:
+                                              id: wifi_status_lbl
+                                              text: "Saved — connected"
+                                          - logger.log: "WiFi saved and connected"
+                                          - delay: 800ms
+                                          - lvgl.page.show: page_main
+                                      on_error:
+                                        then:
+                                          - lvgl.label.update:
+                                              id: wifi_status_lbl
+                                              text: "Failed — check SSID/password"
+                                          - logger.log: "WiFi connect failed (check credentials)"
+              # Extra slack so Back/Save can be scrolled up away from the keyboard edge.
+              - obj:
+                  height: 56
+                  border_width: 0
+                  bg_opa: TRANSP
+        - keyboard:
+            id: wifi_kb
+            align: TOP_LEFT
+            x: 0
+            y: 138
+            width: 320
+            height: 102
+            bg_color: 0x37474F
+            bg_opa: COVER
+            border_width: 0
+            pad_all: 2
+            textarea: wifi_ssid_ta
+            mode: TEXT_LOWER
+
+switch:
+  - platform: restart
+    name: "${friendly_name} restart"
